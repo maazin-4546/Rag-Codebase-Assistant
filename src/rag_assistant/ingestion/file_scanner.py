@@ -115,14 +115,10 @@ def scan_repository(repository_path: str) -> list[FileRecord]:
     root_path = Path(repository_path).resolve()
 
     if not root_path.exists():
-        raise FileNotFoundError(
-            f"Repository does not exist: {root_path}"
-        )
+        raise FileNotFoundError(f"Repository does not exist: {root_path}")
 
     if not root_path.is_dir():
-        raise NotADirectoryError(
-            f"Expected a repository directory: {root_path}"
-        )
+        raise NotADirectoryError(f"Expected a repository directory: {root_path}")
 
     discovered_files = []
 
