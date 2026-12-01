@@ -26,21 +26,11 @@ class CodeChunk:
 
 
 PARSERS = {
-    "Python": lambda: Parser(
-        Language(ts_python.language())
-    ),
-    "JavaScript": lambda: Parser(
-        Language(ts_javascript.language())
-    ),
-    "React": lambda: Parser(
-        Language(ts_javascript.language())
-    ),
-    "TypeScript": lambda: Parser(
-        Language(ts_typescript.language_typescript())
-    ),
-    "React TypeScript": lambda: Parser(
-        Language(ts_typescript.language_tsx())
-    ),
+    "Python": lambda: Parser(Language(ts_python.language())),
+    "JavaScript": lambda: Parser(Language(ts_javascript.language())),
+    "React": lambda: Parser(Language(ts_javascript.language())),
+    "TypeScript": lambda: Parser(Language(ts_typescript.language_typescript())),
+    "React TypeScript": lambda: Parser(Language(ts_typescript.language_tsx())),
 }
 
 
