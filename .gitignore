@@ -9,6 +9,7 @@ __pycache__/
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # Jupyter temporary files
 .ipynb_checkpoints/
