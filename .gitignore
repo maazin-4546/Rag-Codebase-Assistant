@@ -19,5 +19,11 @@ __pycache__/
 # Editor settings
 .vscode/
 
-# OS generated files
-requirements.txt
+# Local search index and generated data
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local embedding model cache
+models/

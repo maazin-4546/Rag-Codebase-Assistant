@@ -352,12 +352,12 @@ def chunk_file(repository_path: Path, file_record: FileRecord, commit_sha: str,)
     return chunks
 
 
-def chunk_repository_files(repository_path: str, safe_files: list[FileRecord]) -> list[CodeChunk]:
+def chunk_repository_files(
+    repository_path: str,
+    safe_files: list[FileRecord],
+) -> list[CodeChunk]:
 
     root_path = Path(repository_path).resolve()
-
-    if not root_path.exists() or not root_path.is_dir():
-        raise NotADirectoryError(f"Invalid repository directory: {root_path}")
 
     commit_sha = get_repository_commit(root_path)
 
