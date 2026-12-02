@@ -1,1 +1,1 @@
-# Symbol indexing components
+# Symbol indexing and dependency mapping components.
