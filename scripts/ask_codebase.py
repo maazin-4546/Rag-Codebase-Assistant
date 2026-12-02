@@ -1,12 +1,13 @@
 import argparse
 
 from rag_assistant.search.hybrid_search import HybridSearchEngine
-from rag_assistant.llm.answer_generator import RAGAnswerGenerator
+from rag_assistant.llm.answer_generator import (RAGAnswerGenerator)
+
 
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Ask questions about an indexed codebase using Gemini."
+        description=("Ask questions about an indexed codebase using Gemini.")
     )
 
     parser.add_argument(
@@ -31,9 +32,7 @@ def main():
 
     print("\nSearching the indexed repository...")
 
-    search_engine = HybridSearchEngine(
-        database_path=args.database,
-    )
+    search_engine = HybridSearchEngine(database_path=args.database)
 
     search_results = search_engine.search(
         query=args.question,
@@ -62,25 +61,51 @@ def main():
     print("\n" + result.answer)
 
     print("\n" + "=" * 70)
-    print("RETRIEVED SOURCES")
+    print("CITATION VALIDATION")
     print("=" * 70)
 
-    for source in result.sources:
+    if result.validation is None:
+        print("Validation: Not performed")
+
+    elif result.validation.is_valid:
+        print("Validation: PASSED")
 
         print(
-            f"\n[{source['source_id']}] "
-            f"{source['file_path']}"
+            f"Valid citations: "
+            f"{result.validation.citation_count}"
         )
 
-        print(
-            f"Lines: {source['start_line']}-"
-            f"{source['end_line']}"
-        )
+    else:
+        print("Validation: FAILED")
 
-        print(f"Commit: {source['commit_sha']}")
+        for error in result.validation.errors:
+            print(f"- {error}")
 
-        if source["symbol_name"]:
-            print(f"Symbol: {source['symbol_name']}")
+    if result.sources:
+
+        print("\n" + "=" * 70)
+        print("VERIFIED RETRIEVED SOURCES")
+        print("=" * 70)
+
+        for source in result.sources:
+
+            print(
+                f"\n[{source['source_id']}] "
+                f"{source['file_path']}"
+            )
+
+            print(
+                f"Lines: {source['start_line']}-"
+                f"{source['end_line']}"
+            )
+
+            print(f"Commit: {source['commit_sha']}")
+
+            if source["symbol_name"]:
+                print(
+                    f"Symbol: {source['symbol_name']}"
+                )
+
 
 if __name__ == "__main__":
     main()

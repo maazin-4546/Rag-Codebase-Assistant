@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 
 from rag_assistant.llm.gemini_client import GeminiClient
+from rag_assistant.llm.answer_validator import (AnswerValidationResult, validate_generated_answer)
 from rag_assistant.search.hybrid_search import SearchResult
+
 
 SYSTEM_INSTRUCTION = """
 You are Codebase Onboarding Assistant, an expert software
@@ -20,20 +22,18 @@ STRICT RULES:
 3. Every code-related claim must reference its source using
    the provided source ID, such as [S1] or [S2].
 
-4. Do not invent source IDs or citations.
+4. Use only source IDs explicitly provided in the context.
 
-5. If the supplied code does not contain enough information,
+5. Never invent source IDs or citations.
+
+6. If the supplied code does not contain enough information,
    clearly state that the available indexed code is insufficient.
 
-6. Explain the actual implementation, not how you think
+7. Explain the actual implementation, not how you think
    the implementation should work.
 
-7. When multiple files are involved, explain how they
+8. When multiple files are involved, explain how they
    interact based on the supplied code.
-
-8. If the user asks what could break after changing something,
-   use only the supplied evidence and clearly identify
-   any limitations.
 
 9. Do not generate code modifications or claim that
    you have changed the repository.
@@ -49,11 +49,14 @@ ANSWER FORMAT:
 - Mention uncertainty where evidence is insufficient.
 """
 
+
 @dataclass
 class GeneratedAnswer:
     question: str
     answer: str
     sources: list[dict]
+    validation: AnswerValidationResult | None = None
+
 
 class RAGAnswerGenerator:
 
@@ -61,17 +64,12 @@ class RAGAnswerGenerator:
         self.gemini = GeminiClient()
 
     @staticmethod
-    def _build_context(
-        search_results: list[SearchResult],
-    ) -> tuple[str, list[dict]]:
+    def _build_context(search_results: list[SearchResult]) -> tuple[str, list[dict]]:
 
         context_parts = []
         sources = []
 
-        for index, result in enumerate(
-            search_results,
-            start=1,
-        ):
+        for index, result in enumerate(search_results, start=1):
             source_id = f"S{index}"
 
             source = {
@@ -102,6 +100,29 @@ class RAGAnswerGenerator:
 
         return "\n\n".join(context_parts), sources
 
+    def _build_prompt(self, question: str, context: str,) -> str:
+
+        return f"""
+            DEVELOPER QUESTION:
+
+            {question}
+
+            RETRIEVED CODE CONTEXT:
+
+            {context}
+
+            INSTRUCTIONS:
+
+            Answer the developer question using the retrieved code.
+
+            Cite the supplied source IDs wherever you make code-related
+            claims.
+
+            Only use the source IDs supplied above.
+
+            Do not make assumptions about code that was not retrieved.
+            """
+
     def generate_answer(
         self,
         question: str,
@@ -126,27 +147,12 @@ class RAGAnswerGenerator:
             search_results,
         )
 
-        prompt = f"""
-            DEVELOPER QUESTION:
+        prompt = self._build_prompt(
+            question,
+            context,
+        )
 
-            {question}
-
-            RETRIEVED CODE CONTEXT:
-
-            {context}
-
-            INSTRUCTIONS:
-
-            Answer the developer question using the retrieved code.
-
-            Cite the supplied source IDs wherever you make code-related
-            claims.
-
-            Do not make assumptions about code that was not retrieved.
-
-            If the evidence is insufficient, say so explicitly.
-            """
-
+        # First Gemini response.
         answer = self.gemini.generate_response(
             prompt=prompt,
             system_instruction=SYSTEM_INSTRUCTION,
@@ -154,8 +160,85 @@ class RAGAnswerGenerator:
             max_output_tokens=2048,
         )
 
+        validation = validate_generated_answer(
+            answer=answer,
+            sources=sources,
+            search_results=search_results,
+        )
+
+        # Retry once if citation validation fails.
+        if not validation.is_valid:
+
+            print(
+                "\nCitation validation failed. "
+                "Requesting one corrected response..."
+            )
+
+            retry_prompt = f"""
+                The previous answer failed citation validation.
+
+                PREVIOUS ANSWER:
+
+                {answer}
+
+                VALIDATION ERRORS:
+
+                {chr(10).join(validation.errors)}
+
+
+                ORIGINAL DEVELOPER QUESTION:
+
+                {question}
+
+                RETRIEVED CODE CONTEXT:
+
+                {context}
+
+                TASK:
+
+                Generate a corrected answer.
+
+                Important rules:
+
+                1. Use only the supplied source IDs.
+                2. Do not invent citations.
+                3. Every code-related claim must include a valid citation.
+                4. If evidence is insufficient, clearly say so.
+                5. Return only the corrected answer.
+                """
+
+            answer = self.gemini.generate_response(
+                prompt=retry_prompt,
+                system_instruction=SYSTEM_INSTRUCTION,
+                temperature=0.1,
+                max_output_tokens=2048,
+            )
+
+            validation = validate_generated_answer(
+                answer=answer,
+                sources=sources,
+                search_results=search_results,
+            )
+
+        # Never return an unverified answer as trustworthy.
+        if not validation.is_valid:
+
+            return GeneratedAnswer(
+                question=question,
+                answer=(
+                    "I could not produce an answer with "
+                    "verifiable source citations.\n\n"
+                    "Please try rephrasing your question or "
+                    "using a more specific function, class "
+                    "or file name."
+                ),
+                sources=[],
+                validation=validation,
+            )
+
         return GeneratedAnswer(
             question=question,
             answer=answer,
             sources=sources,
+            validation=validation,
         )
