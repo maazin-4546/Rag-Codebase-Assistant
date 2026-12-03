@@ -95,9 +95,7 @@ def main():
     # Persist chunks, embeddings and symbols.
     print("\nBuilding hybrid search index...")
 
-    engine = HybridSearchEngine(
-        database_path=args.database,
-    )
+    engine = HybridSearchEngine()
 
     result = engine.index_repository(
         chunks=chunks,

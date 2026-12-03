@@ -27,7 +27,7 @@ def main():
 
     args = parser.parse_args()
 
-    engine = HybridSearchEngine(database_path=args.database,)
+    engine = HybridSearchEngine()
 
     results = engine.search(
         query=args.query,

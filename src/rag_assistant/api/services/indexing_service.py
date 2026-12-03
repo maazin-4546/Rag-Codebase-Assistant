@@ -11,6 +11,7 @@ from rag_assistant.ingestion.repository_scanner import (scan_repository_safely)
 from rag_assistant.ingestion.code_chunker import (chunk_repository_files, get_repository_commit)
 from rag_assistant.indexing.symbol_extractor import (extract_symbols)
 from rag_assistant.search.hybrid_search import (HybridSearchEngine)
+from rag_assistant.database.connection import (get_connection)
 
 
 load_dotenv()
@@ -76,8 +77,7 @@ def run_repository_indexing():
 
     try:
 
-        repository_path = os.getenv("REPOSITORY_PATH")
-        database_path = os.getenv("SEARCH_DATABASE_PATH", "data/search_index.db")
+        repository_path = os.getenv("REPOSITORY_PATH")        
 
         if not repository_path:
             raise ValueError("REPOSITORY_PATH is not configured.")
@@ -123,16 +123,37 @@ def run_repository_indexing():
 
             all_symbols.extend(symbols)
 
-        # 5. Store chunks, embeddings and symbols.
-        engine = HybridSearchEngine(
-            database_path=database_path,
-        )
+        # 5. Store chunks, embeddings and symbols.        
+        engine = HybridSearchEngine(database_url=os.getenv("DATABASE_URL"))
 
         engine.index_repository(
             chunks=chunks,
             symbols=all_symbols,
             replace_existing=True,
         )
+        
+        with get_connection() as connection:
+
+            with connection.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    UPDATE repositories
+
+                    SET
+                        local_path = %s,
+                        indexed_commit_sha = %s,
+                        last_indexed_at = CURRENT_TIMESTAMP
+
+                    WHERE repository_id = 'default'
+                    """,
+                    (
+                        str(repository_path),
+                        commit_sha,
+                    ),
+                )
+
+            connection.commit()
 
         # 6. Update indexing status.
         _update_status(

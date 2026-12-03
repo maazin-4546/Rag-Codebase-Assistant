@@ -31,8 +31,8 @@ def main():
     args = parser.parse_args()
 
     print("\nSearching the indexed repository...")
-
-    search_engine = HybridSearchEngine(database_path=args.database)
+    
+    search_engine = HybridSearchEngine()
 
     search_results = search_engine.search(
         query=args.question,

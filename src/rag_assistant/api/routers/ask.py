@@ -1,17 +1,7 @@
-from fastapi import (
-    APIRouter,
-    HTTPException,
-)
+from fastapi import (APIRouter, HTTPException)
 
-from rag_assistant.api.schemas import (
-    AskRequest,
-    AskResponse,
-    AnswerSource,
-)
-
-from rag_assistant.api.services.search_service import (
-    ask_codebase,
-)
+from rag_assistant.api.schemas import (AskRequest, AskResponse, AnswerSource)
+from rag_assistant.api.services.search_service import (ask_codebase)
 
 router = APIRouter()
 

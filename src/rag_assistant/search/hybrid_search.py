@@ -1,19 +1,22 @@
+import os
 import re
-import sqlite3
-
-from dataclasses import dataclass
-from pathlib import Path
-
 import numpy as np
 
-from rag_assistant.search.embedding_provider import (
-    generate_embeddings,
-    generate_query_embedding,
-)
+from dataclasses import dataclass
+from collections import defaultdict
 
+from dotenv import load_dotenv
+from pgvector import Vector
+
+from rag_assistant.database.connection import (get_connection)
+from rag_assistant.database.schema import (initialize_database)
+from rag_assistant.search.embedding_provider import (generate_embeddings, generate_query_embedding)
+
+load_dotenv()
 
 @dataclass
 class SearchResult:
+
     chunk_id: str
     file_path: str
     language: str
@@ -31,91 +34,49 @@ class HybridSearchEngine:
 
     def __init__(
         self,
-        database_path: str = "data/search_index.db",
-        model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+        database_url: str | None = None,
+        model_name: str | None = None,
     ):
-        self.database_path = Path(database_path)
-        self.model_name = model_name
 
-        self.database_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
+        self.database_url = (
+            database_url
+            or os.getenv("DATABASE_URL")
         )
 
-        self._initialize_database()
+        self.model_name = (
+            model_name
+            or os.getenv(
+                "EMBEDDING_MODEL",
+                "sentence-transformers/all-MiniLM-L6-v2",
+            )
+        )
 
-    def _connect(self):
-        connection = sqlite3.connect(self.database_path)
-        connection.row_factory = sqlite3.Row
+        if not self.database_url:
+            raise ValueError("DATABASE_URL is not configured.")
 
-        return connection
-
-    def _initialize_database(self):
-        with self._connect() as connection:
-
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS code_chunks (
-                    chunk_id TEXT PRIMARY KEY,
-                    file_path TEXT NOT NULL,
-                    language TEXT NOT NULL,
-                    chunk_type TEXT NOT NULL,
-                    symbol_name TEXT,
-                    start_line INTEGER NOT NULL,
-                    end_line INTEGER NOT NULL,
-                    commit_sha TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    embedding BLOB NOT NULL
-                )
-            """)
-
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS idx_chunks_file_path
-                ON code_chunks(file_path)
-            """)
-
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS symbols (
-                    symbol_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    qualified_name TEXT NOT NULL,
-                    symbol_type TEXT NOT NULL,
-                    file_path TEXT NOT NULL,
-                    language TEXT NOT NULL,
-                    start_line INTEGER NOT NULL,
-                    end_line INTEGER NOT NULL,
-                    commit_sha TEXT NOT NULL
-                )
-            """)
-
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS idx_symbols_name
-                ON symbols(name)
-            """)
-
-            connection.execute("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS code_chunks_fts
-                USING fts5(
-                    chunk_id UNINDEXED,
-                    file_path,
-                    symbol_name,
-                    content,
-                    tokenize='unicode61'
-                )
-            """)
+        # Create the database schema if it does not exist.
+        initialize_database(self.database_url)
 
     @staticmethod
-    def _get_chunk_value(chunk, field, default=None):
-        if isinstance(chunk, dict):
-            return chunk.get(field, default)
+    def _chunk_values(chunk, embedding):
 
-        return getattr(chunk, field, default)
-
-    @staticmethod
-    def _get_symbol_value(symbol, field, default=None):
-        if isinstance(symbol, dict):
-            return symbol.get(field, default)
-
-        return getattr(symbol, field, default)
+        return (
+            chunk.chunk_id,
+            chunk.file_path,
+            chunk.language,
+            chunk.chunk_type,
+            chunk.symbol_name,
+            chunk.start_line,
+            chunk.end_line,
+            chunk.commit_sha,
+            chunk.content,
+            Vector(
+                np.asarray(
+                    embedding,
+                    dtype=np.float32,
+                )
+            ),
+        )
 
     def index_repository(
         self,
@@ -123,59 +84,89 @@ class HybridSearchEngine:
         symbols: list,
         replace_existing: bool = True,
     ):
-        """
-        Persist code chunks, symbol definitions and embeddings.
-
-        `chunks` should contain CodeChunk objects from Step 5.
-        `symbols` should contain SymbolRecord objects from Step 7.
-        """
 
         if not chunks:
             raise ValueError("No code chunks were provided for indexing.")
 
-        chunk_texts = [
-            self._get_chunk_value(chunk, "content", "")
+        # Generate embeddings before opening the database transaction.
+        texts = [
+            chunk.content
             for chunk in chunks
         ]
 
-        if any(not text.strip() for text in chunk_texts):
-            raise ValueError("A code chunk contains empty content.")
+        embeddings = generate_embeddings(texts)
 
-        print(f"Generating embeddings for {len(chunks)} code chunks...")
+        if len(embeddings) != len(chunks):
+            raise ValueError("Embedding count does not match code chunk count.")
 
-        embeddings = generate_embeddings(
-            texts=chunk_texts,
-            model_name=self.model_name,
-        )
+        if embeddings.shape[1] != 384:
+            raise ValueError(
+                "Embedding dimension mismatch. "
+                "Expected 384 dimensions for all-MiniLM-L6-v2."
+            )
 
-        print("Saving code chunks and embeddings...")
+        chunk_records = [
+            self._chunk_values(chunk, embedding)
+            for chunk, embedding in zip(chunks, embeddings)
+        ]
 
-        with self._connect() as connection:
+        symbol_records = [
+            (
+                symbol.symbol_id,
+                symbol.name,
+                symbol.qualified_name,
+                symbol.symbol_type,
+                symbol.file_path,
+                symbol.language,
+                symbol.start_line,
+                symbol.end_line,
+                symbol.commit_sha,
+            )
+            for symbol in symbols
+        ]
 
-            if replace_existing:
-                connection.execute("DELETE FROM code_chunks")
-                connection.execute("DELETE FROM symbols")
-                connection.execute("DELETE FROM code_chunks_fts")
+        with get_connection(self.database_url) as connection:
 
-            for chunk, embedding in zip(chunks, embeddings):
+            with connection.cursor() as cursor:
 
-                chunk_id = self._get_chunk_value(chunk, "chunk_id")
-
-                if not chunk_id:
-                    raise ValueError("A code chunk is missing chunk_id.")
-
-                file_path = self._get_chunk_value(chunk, "file_path")
-                language = self._get_chunk_value(chunk, "language")
-                chunk_type = self._get_chunk_value(chunk, "chunk_type")
-                symbol_name = self._get_chunk_value(chunk, "symbol_name")
-                start_line = self._get_chunk_value(chunk, "start_line")
-                end_line = self._get_chunk_value(chunk, "end_line")
-                commit_sha = self._get_chunk_value(chunk, "commit_sha")
-                content = self._get_chunk_value(chunk, "content")
-
-                connection.execute(
+                # The current SOW uses one repository.
+                cursor.execute(
                     """
-                    INSERT OR REPLACE INTO code_chunks (
+                    INSERT INTO repositories (
+                        repository_id
+                    )
+                    VALUES ('default')
+                    ON CONFLICT (repository_id)
+                    DO NOTHING
+                    """
+                )
+
+                if replace_existing:
+
+                    cursor.execute(
+                        """
+                        DELETE FROM symbol_references
+                        WHERE repository_id = 'default'
+                        """
+                    )
+
+                    cursor.execute(
+                        """
+                        DELETE FROM symbols
+                        WHERE repository_id = 'default'
+                        """
+                    )
+
+                    cursor.execute(
+                        """
+                        DELETE FROM code_chunks
+                        WHERE repository_id = 'default'
+                        """
+                    )
+
+                cursor.executemany(
+                    """
+                    INSERT INTO code_chunks (
                         chunk_id,
                         file_path,
                         language,
@@ -187,333 +178,276 @@ class HybridSearchEngine:
                         content,
                         embedding
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (chunk_id)
+                    DO UPDATE SET
+                        file_path = EXCLUDED.file_path,
+                        language = EXCLUDED.language,
+                        chunk_type = EXCLUDED.chunk_type,
+                        symbol_name = EXCLUDED.symbol_name,
+                        start_line = EXCLUDED.start_line,
+                        end_line = EXCLUDED.end_line,
+                        commit_sha = EXCLUDED.commit_sha,
+                        content = EXCLUDED.content,
+                        embedding = EXCLUDED.embedding
                     """,
-                    (
-                        chunk_id,
-                        file_path,
-                        language,
-                        chunk_type,
-                        symbol_name,
-                        start_line,
-                        end_line,
-                        commit_sha,
-                        content,
-                        embedding.tobytes(),
-                    ),
+                    chunk_records,
                 )
 
-                connection.execute(
-                    """
-                    INSERT INTO code_chunks_fts (
-                        chunk_id,
+                if symbol_records:
+
+                    cursor.executemany(
+                        """
+                        INSERT INTO symbols (
+                            symbol_id,
+                            name,
+                            qualified_name,
+                            symbol_type,
+                            file_path,
+                            language,
+                            start_line,
+                            end_line,
+                            commit_sha
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s
+                        )
+                        ON CONFLICT (symbol_id)
+                        DO UPDATE SET
+                            name = EXCLUDED.name,
+                            qualified_name = EXCLUDED.qualified_name,
+                            symbol_type = EXCLUDED.symbol_type,
+                            file_path = EXCLUDED.file_path,
+                            language = EXCLUDED.language,
+                            start_line = EXCLUDED.start_line,
+                            end_line = EXCLUDED.end_line,
+                            commit_sha = EXCLUDED.commit_sha
+                        """,
+                        symbol_records,
+                    )
+
+            connection.commit()
+
+        print(
+            f"Indexed {len(chunks)} code chunks "
+            f"and {len(symbols)} symbols in PostgreSQL."
+        )
+
+    @staticmethod
+    def _get_result_columns():
+
+        return """
+            chunk_id,
+            file_path,
+            language,
+            chunk_type,
+            symbol_name,
+            start_line,
+            end_line,
+            commit_sha,
+            content
+        """
+
+    def _search_exact_symbols(
+        self,
+        cursor,
+        query: str,
+        candidate_limit: int,
+    ):
+
+        identifiers = list(
+            dict.fromkeys(
+                re.findall(
+                    r"[A-Za-z_$][A-Za-z0-9_$]*",
+                    query,
+                )
+            )
+        )
+
+        results = {}
+
+        for identifier in identifiers:
+
+            cursor.execute(
+                f"""
+                SELECT DISTINCT c.*
+                FROM symbols s
+
+                JOIN code_chunks c
+                    ON c.repository_id = s.repository_id
+                    AND c.file_path = s.file_path
+                    AND c.commit_sha = s.commit_sha
+                    AND (
+                        c.symbol_name = s.name
+                        OR c.symbol_name = s.qualified_name
+                    )
+
+                WHERE s.repository_id = 'default'
+                    AND (
+                        LOWER(s.name) = LOWER(%s)
+                        OR LOWER(s.qualified_name) = LOWER(%s)
+                    )
+
+                ORDER BY c.file_path, c.start_line
+
+                LIMIT %s
+                """,
+                (
+                    identifier,
+                    identifier,
+                    candidate_limit,
+                ),
+            )
+
+            for row in cursor.fetchall():
+
+                results[row["chunk_id"]] = row
+
+        return list(results.values())[:candidate_limit]
+
+    def _search_keywords(
+        self,
+        cursor,
+        query: str,
+        candidate_limit: int,
+    ):
+
+        cursor.execute(
+            f"""
+            SELECT
+                {self._get_result_columns()},
+
+                ts_rank_cd(
+                    to_tsvector(
+                        'simple',
+                        concat_ws(
+                            ' ',
+                            file_path,
+                            symbol_name,
+                            content
+                        )
+                    ),
+                    plainto_tsquery('simple', %s)
+                ) AS keyword_score
+
+            FROM code_chunks
+
+            WHERE repository_id = 'default'
+
+                AND to_tsvector(
+                    'simple',
+                    concat_ws(
+                        ' ',
                         file_path,
                         symbol_name,
                         content
                     )
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        chunk_id,
-                        file_path,
-                        symbol_name or "",
-                        content,
-                    ),
-                )
+                ) @@ plainto_tsquery('simple', %s)
 
-            for symbol in symbols:
+            ORDER BY keyword_score DESC
 
-                connection.execute(
-                    """
-                    INSERT OR REPLACE INTO symbols (
-                        symbol_id,
-                        name,
-                        qualified_name,
-                        symbol_type,
-                        file_path,
-                        language,
-                        start_line,
-                        end_line,
-                        commit_sha
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        self._get_symbol_value(symbol, "symbol_id"),
-                        self._get_symbol_value(symbol, "name"),
-                        self._get_symbol_value(symbol, "qualified_name"),
-                        self._get_symbol_value(symbol, "symbol_type"),
-                        self._get_symbol_value(symbol, "file_path"),
-                        self._get_symbol_value(symbol, "language"),
-                        self._get_symbol_value(symbol, "start_line"),
-                        self._get_symbol_value(symbol, "end_line"),
-                        self._get_symbol_value(symbol, "commit_sha"),
-                    ),
-                )
-
-        return {
-            "indexed_chunks": len(chunks),
-            "indexed_symbols": len(symbols),
-            "embedding_dimensions": int(embeddings.shape[1]),
-        }
-
-    @staticmethod
-    def _extract_identifiers(query: str) -> list[str]:
-        """
-        Extract possible function, class and variable identifiers.
-
-        Examples:
-            verifyToken
-            UserController
-            get_user_by_id
-        """
-
-        identifiers = re.findall(
-            r"\b[A-Za-z_$][A-Za-z0-9_$]*\b",
-            query,
+            LIMIT %s
+            """,
+            (
+                query,
+                query,
+                candidate_limit,
+            ),
         )
 
-        stop_words = {
-            "where",
-            "what",
-            "when",
-            "which",
-            "does",
-            "this",
-            "that",
-            "with",
-            "from",
-            "have",
-            "function",
-            "class",
-            "file",
-            "show",
-            "find",
-            "the",
-            "and",
-            "for",
-            "how",
-            "is",
-            "are",
-            "can",
-        }
+        return cursor.fetchall()
 
-        return [
-            item
-            for item in identifiers
-            if item.lower() not in stop_words
-        ]
-
-    def _exact_symbol_search(
+    def _search_vectors(
         self,
+        cursor,
         query: str,
-        limit: int,
-    ) -> list[str]:
+        candidate_limit: int,
+    ):
 
-        identifiers = self._extract_identifiers(query)
+        query_embedding = generate_query_embedding(query)
 
-        if not identifiers:
-            return []
-
-        results = []
-
-        with self._connect() as connection:
-
-            for identifier in identifiers:
-
-                rows = connection.execute(
-                    """
-                    SELECT
-                        c.chunk_id
-                    FROM symbols s
-                    JOIN code_chunks c
-                        ON c.file_path = s.file_path
-                        AND c.start_line <= s.end_line
-                        AND c.end_line >= s.start_line
-                    WHERE s.name = ?
-                    ORDER BY s.start_line
-                    LIMIT ?
-                    """,
-                    (identifier, limit),
-                ).fetchall()
-
-                results.extend(row["chunk_id"] for row in rows)
-
-        return list(dict.fromkeys(results))[:limit]
-
-    def _keyword_search(self, query: str, limit: int) -> list[str]:
-
-        tokens = re.findall(
-            r"[A-Za-z0-9_]+",
-            query,
-        )
-
-        if not tokens:
-            return []
-
-        fts_query = " OR ".join(
-            f'"{token.replace(chr(34), "")}"'
-            for token in tokens
-        )
-
-        with self._connect() as connection:
-
-            rows = connection.execute(
-                """
-                SELECT
-                    chunk_id
-                FROM code_chunks_fts
-                WHERE code_chunks_fts MATCH ?
-                ORDER BY bm25(code_chunks_fts)
-                LIMIT ?
-                """,
-                (fts_query, limit),
-            ).fetchall()
-
-        return [row["chunk_id"] for row in rows]
-
-    def _semantic_search(self, query: str, limit: int) -> list[str]:
-
-        query_embedding = generate_query_embedding(
-            query=query,
-            model_name=self.model_name,
-        )
-
-        results = []
-
-        with self._connect() as connection:
-
-            rows = connection.execute(
-                """
-                SELECT
-                    chunk_id,
-                    embedding
-                FROM code_chunks
-                """
-            ).fetchall()
-
-        for row in rows:
-
-            stored_embedding = np.frombuffer(
-                row["embedding"],
+        query_vector = Vector(
+            np.asarray(
+                query_embedding,
                 dtype=np.float32,
-            )
-
-            if stored_embedding.shape != query_embedding.shape:
-                continue
-
-            similarity = float(
-                np.dot(query_embedding, stored_embedding)
-            )
-
-            results.append(
-                (row["chunk_id"], similarity)
-            )
-
-        results.sort(
-            key=lambda item: item[1],
-            reverse=True,
+            ).reshape(-1)
         )
 
-        return [
-            chunk_id
-            for chunk_id, score in results[:limit]
-        ]
+        cursor.execute(
+            f"""
+            SELECT
+                {self._get_result_columns()},
+
+                1 - (
+                    embedding <=> %s
+                ) AS vector_score
+
+            FROM code_chunks
+
+            WHERE repository_id = 'default'
+
+            ORDER BY embedding <=> %s
+
+            LIMIT %s
+            """,
+            (
+                query_vector,
+                query_vector,
+                candidate_limit,
+            ),
+        )
+
+        return cursor.fetchall()
 
     @staticmethod
-    def _reciprocal_rank_fusion(
-        result_lists: dict[str, list[str]],
-        k: int = 60,
-    ) -> dict[str, dict]:
+    def _fuse_results(
+        result_groups: dict,
+        top_k: int,
+        rrf_k: int = 60,
+    ):
 
-        combined = {}
+        fused = defaultdict(
+            lambda: {
+                "row": None,
+                "score": 0.0,
+                "matched_by": [],
+            }
+        )
 
-        for search_type, chunk_ids in result_lists.items():
+        for method, rows in result_groups.items():
 
-            for rank, chunk_id in enumerate(chunk_ids, start=1):
+            for rank, row in enumerate(
+                rows,
+                start=1,
+            ):
 
-                if chunk_id not in combined:
-                    combined[chunk_id] = {
-                        "score": 0.0,
-                        "matched_by": [],
-                    }
+                chunk_id = row["chunk_id"]
 
-                combined[chunk_id]["score"] += 1 / (k + rank)
+                fused[chunk_id]["row"] = row
 
-                combined[chunk_id]["matched_by"].append(
-                    search_type
+                fused[chunk_id]["score"] += (
+                    1.0 / (rrf_k + rank)
                 )
 
-        return combined
+                fused[chunk_id]["matched_by"].append(
+                    method
+                )
 
-    def search(
-        self,
-        query: str,
-        top_k: int = 5,
-        candidate_limit: int = 20,
-    ) -> list[SearchResult]:
-
-        if not query.strip():
-            raise ValueError("Search query cannot be empty.")
-
-        exact_results = self._exact_symbol_search(
-            query,
-            candidate_limit,
-        )
-
-        keyword_results = self._keyword_search(
-            query,
-            candidate_limit,
-        )
-
-        semantic_results = self._semantic_search(
-            query,
-            candidate_limit,
-        )
-
-        ranked_results = self._reciprocal_rank_fusion({
-            "exact_symbol": exact_results,
-            "keyword": keyword_results,
-            "semantic": semantic_results,
-        })
-
-        if not ranked_results:
-            return []
-
-        sorted_ids = sorted(
-            ranked_results,
-            key=lambda chunk_id: ranked_results[chunk_id]["score"],
+        ranked_results = sorted(
+            fused.values(),
+            key=lambda item: item["score"],
             reverse=True,
-        )[:top_k]
-
-        placeholders = ",".join("?" for _ in sorted_ids)
-
-        with self._connect() as connection:
-
-            rows = connection.execute(
-                f"""
-                SELECT *
-                FROM code_chunks
-                WHERE chunk_id IN ({placeholders})
-                """,
-                sorted_ids,
-            ).fetchall()
-
-        chunk_lookup = {
-            row["chunk_id"]: row
-            for row in rows
-        }
+        )
 
         final_results = []
 
-        for chunk_id in sorted_ids:
+        for item in ranked_results[:top_k]:
 
-            row = chunk_lookup.get(chunk_id)
-
-            if row is None:
-                continue
-
-            ranking = ranked_results[chunk_id]
+            row = item["row"]
 
             final_results.append(
                 SearchResult(
@@ -526,9 +460,57 @@ class HybridSearchEngine:
                     end_line=row["end_line"],
                     commit_sha=row["commit_sha"],
                     content=row["content"],
-                    score=ranking["score"],
-                    matched_by=ranking["matched_by"],
+                    score=item["score"],
+                    matched_by=item["matched_by"],
                 )
             )
 
         return final_results
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        candidate_limit: int = 20,
+    ):
+
+        if not query.strip():
+            raise ValueError(
+                "Search query cannot be empty."
+            )
+
+        if top_k < 1 or candidate_limit < 1:
+            raise ValueError(
+                "Search limits must be greater than zero."
+            )
+
+        with get_connection(self.database_url) as connection:
+
+            with connection.cursor() as cursor:
+
+                symbol_results = self._search_exact_symbols(
+                    cursor,
+                    query,
+                    candidate_limit,
+                )
+
+                keyword_results = self._search_keywords(
+                    cursor,
+                    query,
+                    candidate_limit,
+                )
+
+                vector_results = self._search_vectors(
+                    cursor,
+                    query,
+                    candidate_limit,
+                )
+
+        return self._fuse_results(
+            result_groups={
+                "symbol": symbol_results,
+                "keyword": keyword_results,
+                "vector": vector_results,
+            },
+            top_k=top_k,
+        )
