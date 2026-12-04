@@ -1,7 +1,11 @@
-from fastapi import (APIRouter, HTTPException)
+import logging
+
+from fastapi import (APIRouter, HTTPException, status)
 
 from rag_assistant.api.schemas import (SearchRequest, SearchResponse, SearchResultItem)
 from rag_assistant.api.services.search_service import (search_code)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -30,6 +34,7 @@ def search_repository(
                 content=result.content,
                 score=result.score,
                 matched_by=result.matched_by,
+                repository_id=result.repository_id,
             )
             for result in results
         ]
@@ -40,9 +45,23 @@ def search_repository(
             results=formatted_results,
         )
 
-    except Exception as error:
+    except ValueError as error:
+        error_status = (
+            status.HTTP_404_NOT_FOUND
+            if "not registered" in str(error).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
 
         raise HTTPException(
-            status_code=500,
+            status_code=error_status,
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+
+        logger.exception("Code search failed.")
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Code search failed. Check backend logs.",
         ) from error

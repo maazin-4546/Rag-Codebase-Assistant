@@ -1,7 +1,11 @@
-from fastapi import (APIRouter, HTTPException)
+import logging
+
+from fastapi import (APIRouter, HTTPException, status)
 
 from rag_assistant.api.schemas import (AskRequest, AskResponse, AnswerSource)
 from rag_assistant.api.services.search_service import (ask_codebase)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -39,15 +43,30 @@ def ask_repository(
             validation_status = "failed"
 
         return AskResponse(
+            repository_id=request.repository_id,
             question=result.question,
             answer=result.answer,
             sources=sources,
             citation_validation=validation_status,
         )
 
-    except Exception as error:
+    except ValueError as error:
+        error_status = (
+            status.HTTP_404_NOT_FOUND
+            if "not registered" in str(error).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
 
         raise HTTPException(
-            status_code=500,
+            status_code=error_status,
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+
+        logger.exception("Ask codebase failed.")
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to generate an answer. Check backend logs.",
         ) from error

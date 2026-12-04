@@ -5,7 +5,10 @@ from pathlib import Path
 from threading import Lock
 
 from rag_assistant.database.connection import (get_connection)
-from rag_assistant.api.services.repository_service import (get_repository)
+from rag_assistant.api.services.repository_service import (
+    clone_repository,
+    get_repository,
+)
 from rag_assistant.ingestion.repository_scanner import (scan_repository_safely)
 from rag_assistant.ingestion.code_chunker import (chunk_repository_files, get_repository_commit)
 from rag_assistant.indexing.symbol_extractor import (extract_symbols)
@@ -98,7 +101,15 @@ def run_repository_indexing(repository_id: str):
         if not repository:
             raise ValueError("Repository is not registered.")
 
-        repository_path_value = repository["local_path"]
+        repository_path_value = repository.get("local_path")
+
+        if (
+            not repository_path_value
+            or not Path(repository_path_value).resolve().is_dir()
+        ):
+            if repository.get("repository_url"):
+                repository = clone_repository(repository_id)
+                repository_path_value = repository.get("local_path")
 
         if not repository_path_value:
             raise ValueError(
@@ -110,6 +121,21 @@ def run_repository_indexing(repository_id: str):
 
         if not repository_path.is_dir():
             raise FileNotFoundError("Repository directory does not exist.")
+
+        with get_connection() as connection:
+
+            with connection.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    UPDATE repositories
+                    SET status = 'INDEXING'
+                    WHERE repository_id = %s
+                    """,
+                    (repository_id,),
+                )
+
+            connection.commit()
 
         # 1. Security scan before reading source files.
         scan_result = scan_repository_safely(str(repository_path))
@@ -124,7 +150,10 @@ def run_repository_indexing(repository_id: str):
         commit_sha = get_repository_commit(repository_path)
 
         # 3. Generate code chunks.
-        chunks = chunk_repository_files(scan_result.safe_files, commit_sha)
+        chunks = chunk_repository_files(
+            repository_path=str(repository_path),
+            safe_files=scan_result.safe_files,
+        )
 
         # 4. Extract symbols.
         all_symbols = []
