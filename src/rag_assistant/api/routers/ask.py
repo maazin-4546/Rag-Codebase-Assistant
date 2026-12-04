@@ -11,8 +11,8 @@ def ask_repository(
 ):
 
     try:
-
         result = ask_codebase(
+            repository_id=request.repository_id,
             question=request.question,
             top_k=request.top_k,
         )

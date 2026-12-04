@@ -18,6 +18,17 @@ CREATE TABLE IF NOT EXISTS repositories (
 
     indexed_commit_sha TEXT,
 
+    status TEXT NOT NULL DEFAULT 'PENDING_CLONE'
+        CHECK (
+            status IN (
+                'PENDING_CLONE',
+                'READY',
+                'INDEXING',
+                'INDEXED',
+                'FAILED'
+            )
+        ),
+
     last_indexed_at TIMESTAMPTZ,
 
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
@@ -274,6 +285,27 @@ CREATE INDEX IF NOT EXISTS idx_history_embedding
 ON history_items
 USING hnsw (embedding vector_cosine_ops)
 WHERE embedding IS NOT NULL;
+
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS status TEXT
+NOT NULL DEFAULT 'READY';
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS repository_url TEXT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS local_path TEXT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS default_branch TEXT
+DEFAULT 'main';
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS indexed_commit_sha TEXT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS last_indexed_at TIMESTAMPTZ;
 
 """
 

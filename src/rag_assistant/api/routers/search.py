@@ -10,8 +10,9 @@ def search_repository(
     request: SearchRequest,
 ):
 
-    try:
+    try:        
         results = search_code(
+            repository_id=request.repository_id,
             query=request.query,
             top_k=request.top_k,
         )

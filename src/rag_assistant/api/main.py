@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from rag_assistant.api.routers import repositories
 from rag_assistant.api.routers import (health, indexing, search, ask)
 
 app = FastAPI(
@@ -35,6 +36,12 @@ app.include_router(
     ask.router,
     prefix=API_PREFIX,
     tags=["Ask Codebase"],
+)
+
+app.include_router(
+    repositories.router,
+    prefix=API_PREFIX,
+    tags=["Repositories"],
 )
 
 @app.get("/")
