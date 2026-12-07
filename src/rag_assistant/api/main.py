@@ -2,6 +2,7 @@ from fastapi import FastAPI
 
 from rag_assistant.api.routers import repositories
 from rag_assistant.api.routers import (health, indexing, search, ask)
+from rag_assistant.api.routers.github import (router as github_router)
 
 app = FastAPI(
     title="Codebase Onboarding Assistant",
@@ -42,6 +43,11 @@ app.include_router(
     repositories.router,
     prefix=API_PREFIX,
     tags=["Repositories"],
+)
+
+app.include_router(
+    github_router,
+    prefix=API_PREFIX,
 )
 
 @app.get("/")

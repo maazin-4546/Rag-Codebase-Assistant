@@ -11,6 +11,10 @@ __pycache__/
 .env.*
 !.env.example
 
+credentials/
+*.pem
+*.key
+
 # Jupyter temporary files
 .ipynb_checkpoints/
 
@@ -25,6 +29,7 @@ data/
 *.db
 *.sqlite
 *.sqlite3
+repositories/
 
 # Local embedding model cache
 models/
