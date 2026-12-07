@@ -1,10 +1,87 @@
 import json
+import re
 import shutil
 import subprocess
 import tempfile
 
 from dataclasses import dataclass
 from pathlib import Path
+
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "private_key_block",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "github_token",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
+    (
+        "aws_access_key",
+        re.compile(r"\b(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b"),
+    ),
+    (
+        "google_api_key",
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+    ),
+    (
+        "sk_api_key",
+        re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    ),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{16,}"),
+    ),
+    (
+        "url_credentials",
+        re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
+    ),
+    (
+        "credential_assignment",
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|"
+            r"client[_-]?secret|webhook[_-]?secret|password|passwd|private[_-]?key)\b"
+            r"\s*[:=]\s*[\"']?[A-Za-z0-9/+=._-]{12,}[\"']?"
+        ),
+    ),
+)
+
+
+def contains_secret(text: str | None) -> bool:
+    """Return True if text matches any high-confidence secret pattern."""
+    if not text:
+        return False
+    return any(pattern.search(text) for _, pattern in _SECRET_PATTERNS)
+
+
+def redact_secrets(text: str | None) -> str:
+    """Replace any detected secret patterns in text with a safe placeholder."""
+    if not text:
+        return ""
+    sanitized = text
+    for name, pattern in _SECRET_PATTERNS:
+        if name == "url_credentials":
+            sanitized = pattern.sub("https://[REDACTED_SECRET]@", sanitized)
+        else:
+            sanitized = pattern.sub("[REDACTED_SECRET]", sanitized)
+    return sanitized
+
+
+def sanitize_error_message(error: Exception | str, max_length: int = 500) -> str:
+    """Sanitize an exception or error string so secrets are never persisted or exposed."""
+    raw = str(error) if error is not None else ""
+    cleaned = redact_secrets(raw).strip()
+    if len(cleaned) > max_length:
+        return cleaned[: max_length - 3] + "..."
+    return cleaned
 
 
 @dataclass

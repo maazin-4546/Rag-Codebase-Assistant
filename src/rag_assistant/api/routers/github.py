@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -10,12 +11,21 @@ from urllib.parse import urlencode
 
 import psycopg
 from dotenv import load_dotenv
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from psycopg.rows import dict_row
 
+from rag_assistant.api.services.history_service import (
+    sync_webhook_issue,
+    sync_webhook_issue_comment,
+    sync_webhook_pr_review,
+    sync_webhook_pr_review_comment,
+    sync_webhook_pull_request,
+)
+from rag_assistant.api.services.indexing_service import (sync_repository_after_push)
 from rag_assistant.github.github_client import GitHubClient
 from rag_assistant.github.github_clone import (clone_github_repository)
+from rag_assistant.ingestion.secret_scanner import (sanitize_error_message)
 
 load_dotenv()
 
@@ -497,3 +507,312 @@ def _run_async_token_creation(
             github_repo_id,
         )
     )
+
+
+_SUPPORTED_WEBHOOK_EVENTS = {
+    "ping",
+    "push",
+    "pull_request",
+    "issues",
+    "issue_comment",
+    "pull_request_review",
+    "pull_request_review_comment",
+}
+
+
+def verify_webhook_signature(
+    payload_body: bytes,
+    signature_header: str | None,
+    webhook_secret: str,
+) -> bool:
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+
+    received_digest = signature_header[len("sha256="):].strip()
+    if not received_digest:
+        return False
+
+    expected_digest = hmac.new(
+        webhook_secret.encode("utf-8"),
+        payload_body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    return hmac.compare_digest(expected_digest, received_digest)
+
+
+def _mark_webhook_delivery_status(delivery_id: str, delivery_status: str) -> None:
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE github_webhook_deliveries
+                    SET status = %s,
+                        processed_at = CURRENT_TIMESTAMP
+                    WHERE delivery_id = %s
+                    """,
+                    (delivery_status, delivery_id),
+                )
+            connection.commit()
+    except Exception:
+        logger.warning("Unable to update webhook delivery status for delivery_id=%s", delivery_id)
+
+
+def _process_webhook_event(
+    delivery_id: str,
+    event_type: str,
+    repository_id: str,
+    default_branch: str,
+    payload: dict,
+) -> None:
+    try:
+        action = payload.get("action")
+
+        if event_type == "push":
+            sync_repository_after_push(repository_id=repository_id)
+
+        elif event_type == "pull_request":
+            pr_payload = payload.get("pull_request") or {}
+            sync_webhook_pull_request(
+                repository_id=repository_id,
+                pr_payload=pr_payload,
+            )
+            base_ref = (pr_payload.get("base") or {}).get("ref")
+            if (
+                action == "closed"
+                and pr_payload.get("merged") is True
+                and base_ref == default_branch
+            ):
+                sync_repository_after_push(repository_id=repository_id)
+
+        elif event_type == "pull_request_review":
+            sync_webhook_pr_review(
+                repository_id=repository_id,
+                pr_payload=payload.get("pull_request") or {},
+                review_payload=payload.get("review") or {},
+                action=action,
+            )
+
+        elif event_type == "pull_request_review_comment":
+            sync_webhook_pr_review_comment(
+                repository_id=repository_id,
+                pr_payload=payload.get("pull_request") or {},
+                comment_payload=payload.get("comment") or {},
+                action=action,
+            )
+
+        elif event_type == "issues":
+            sync_webhook_issue(
+                repository_id=repository_id,
+                issue_payload=payload.get("issue") or {},
+                action=action,
+            )
+
+        elif event_type == "issue_comment":
+            sync_webhook_issue_comment(
+                repository_id=repository_id,
+                issue_payload=payload.get("issue") or {},
+                comment_payload=payload.get("comment") or {},
+                action=action,
+            )
+
+        _mark_webhook_delivery_status(delivery_id, "PROCESSED")
+
+    except Exception as exc:
+        logger.warning(
+            "Background webhook processing failed for delivery_id=%s event=%s: %s",
+            delivery_id,
+            event_type,
+            sanitize_error_message(exc),
+        )
+        _mark_webhook_delivery_status(delivery_id, "FAILED")
+
+
+@router.post("/github/webhooks", status_code=status.HTTP_202_ACCEPTED)
+async def handle_github_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
+    """
+    Receive and verify GitHub webhook events and schedule background updates.
+    """
+    webhook_secret = (os.getenv("GITHUB_WEBHOOK_SECRET") or "").strip()
+    if not webhook_secret:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="GitHub webhook secret is not configured.",
+        )
+
+    raw_body = await request.body()
+    signature_header = request.headers.get("X-Hub-Signature-256")
+
+    if not verify_webhook_signature(raw_body, signature_header, webhook_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid GitHub webhook signature.",
+        )
+
+    event_type = (request.headers.get("X-GitHub-Event") or "").strip()
+    if not event_type:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing X-GitHub-Event header.",
+        )
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON webhook payload.",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload must be a JSON object.",
+        )
+
+    payload_hash = hashlib.sha256(raw_body).hexdigest()
+    delivery_id = (
+        request.headers.get("X-GitHub-Delivery") or ""
+    ).strip() or f"{event_type}:{payload_hash}"
+
+    if event_type == "ping":
+        return {"status": "ok", "event": "ping", "delivery_id": delivery_id}
+
+    if event_type not in _SUPPORTED_WEBHOOK_EVENTS:
+        return {
+            "status": "ignored",
+            "event": event_type,
+            "reason": "Unsupported webhook event.",
+        }
+
+    repo_payload = payload.get("repository") or {}
+    github_repo_id = repo_payload.get("id")
+    if not github_repo_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload is missing repository.id.",
+        )
+
+    action = payload.get("action")
+
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT repository_id, default_branch
+                FROM repositories
+                WHERE github_repo_id = %s
+                """,
+                (int(github_repo_id),),
+            )
+            repo_row = cursor.fetchone()
+
+            if not repo_row:
+                return {
+                    "status": "ignored",
+                    "event": event_type,
+                    "github_repo_id": github_repo_id,
+                    "reason": "Repository is not onboarded.",
+                }
+
+            repository_id = str(repo_row["repository_id"])
+            default_branch = repo_row.get("default_branch") or "main"
+
+            # Check branch relevance for push events before scheduling work.
+            if event_type == "push":
+                ref = payload.get("ref") or ""
+                if payload.get("deleted") is True or ref != f"refs/heads/{default_branch}":
+                    return {
+                        "status": "ignored",
+                        "event": event_type,
+                        "repository_id": repository_id,
+                        "reason": f"Push is not for default branch '{default_branch}'.",
+                    }
+
+            cursor.execute(
+                """
+                INSERT INTO github_webhook_deliveries (
+                    delivery_id,
+                    github_repo_id,
+                    event_type,
+                    action,
+                    payload_hash,
+                    status
+                )
+                VALUES (%s, %s, %s, %s, %s, 'RECEIVED')
+                ON CONFLICT (delivery_id) DO NOTHING
+                RETURNING delivery_id
+                """,
+                (
+                    delivery_id,
+                    int(github_repo_id),
+                    event_type,
+                    action,
+                    payload_hash,
+                ),
+            )
+            inserted = cursor.fetchone()
+            if not inserted:
+                connection.commit()
+                return {
+                    "status": "duplicate",
+                    "event": event_type,
+                    "delivery_id": delivery_id,
+                    "repository_id": repository_id,
+                }
+
+            # Immediately update latest default branch commit SHA so freshness
+            # reflects that the index is behind until background sync finishes.
+            if event_type == "push" and payload.get("after"):
+                cursor.execute(
+                    """
+                    UPDATE repositories
+                    SET
+                        latest_default_branch_commit_sha = %s,
+                        last_freshness_checked_at = CURRENT_TIMESTAMP
+                    WHERE repository_id = %s
+                    """,
+                    (payload["after"], repository_id),
+                )
+            elif event_type == "pull_request":
+                pr_payload = payload.get("pull_request") or {}
+                base_ref = (pr_payload.get("base") or {}).get("ref")
+                merge_sha = pr_payload.get("merge_commit_sha")
+                if (
+                    action == "closed"
+                    and pr_payload.get("merged") is True
+                    and base_ref == default_branch
+                    and merge_sha
+                ):
+                    cursor.execute(
+                        """
+                        UPDATE repositories
+                        SET
+                            latest_default_branch_commit_sha = %s,
+                            last_freshness_checked_at = CURRENT_TIMESTAMP
+                        WHERE repository_id = %s
+                        """,
+                        (merge_sha, repository_id),
+                    )
+
+        connection.commit()
+
+    background_tasks.add_task(
+        _process_webhook_event,
+        delivery_id,
+        event_type,
+        repository_id,
+        default_branch,
+        payload,
+    )
+
+    return {
+        "status": "accepted",
+        "event": event_type,
+        "delivery_id": delivery_id,
+        "repository_id": repository_id,
+    }

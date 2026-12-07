@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import urlparse
 from rag_assistant.database.connection import (get_connection)
+from rag_assistant.api.services.freshness_service import (compute_freshness_state)
 
 
 _clone_locks_guard = Lock()
@@ -41,11 +42,23 @@ def _serialize_repository(repository: dict | None):
         return repository
 
     serialized = dict(repository)
+    freshness = compute_freshness_state(serialized)
 
     last_indexed_at = serialized.get("last_indexed_at")
-
     if last_indexed_at is not None and hasattr(last_indexed_at, "isoformat"):
         serialized["last_indexed_at"] = last_indexed_at.isoformat()
+
+    last_history_synced_at = serialized.get("last_history_synced_at")
+    if last_history_synced_at is not None and hasattr(last_history_synced_at, "isoformat"):
+        serialized["last_history_synced_at"] = last_history_synced_at.isoformat()
+
+    serialized["latest_default_branch_commit_sha"] = freshness["latest_default_branch_commit_sha"]
+    serialized["last_history_synced_at"] = freshness["last_history_synced_at"]
+    serialized["sync_status"] = freshness["sync_status"]
+    serialized["last_sync_error"] = freshness["last_sync_error"]
+    serialized["freshness_status"] = freshness["freshness_status"]
+    serialized["is_stale"] = freshness["is_stale"]
+    serialized["stale_reason"] = freshness["stale_reason"]
 
     return serialized
 
@@ -134,7 +147,11 @@ def register_repository(
                     default_branch,
                     status,
                     indexed_commit_sha,
-                    last_indexed_at
+                    last_indexed_at,
+                    latest_default_branch_commit_sha,
+                    last_history_synced_at,
+                    sync_status,
+                    last_sync_error
                 """,
                 (
                     repository_id,
@@ -164,7 +181,11 @@ def list_repositories():
                     default_branch,
                     status,
                     indexed_commit_sha,
-                    last_indexed_at
+                    last_indexed_at,
+                    latest_default_branch_commit_sha,
+                    last_history_synced_at,
+                    sync_status,
+                    last_sync_error
 
                 FROM repositories
 
@@ -355,7 +376,11 @@ def clone_repository(repository_id: str):
                         default_branch,
                         status,
                         indexed_commit_sha,
-                        last_indexed_at
+                        last_indexed_at,
+                        latest_default_branch_commit_sha,
+                        last_history_synced_at,
+                        sync_status,
+                        last_sync_error
                     """,
                     (
                         str(target_path),

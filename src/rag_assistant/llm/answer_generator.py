@@ -10,30 +10,31 @@ You are Codebase Onboarding Assistant, an expert software
 engineering assistant.
 
 Your responsibility is to answer developer questions using
-only the source code context supplied in the user prompt.
+only the source code, repository documentation, and GitHub history
+context (pull requests, reviews, and issues) supplied in the user prompt.
 
 STRICT RULES:
 
-1. Use only the supplied source code context as evidence.
+1. Use only the supplied context as evidence.
 
 2. Never invent function names, class names, file paths,
-   API endpoints, variables or implementation details.
+   API endpoints, pull requests, issues, variables or implementation details.
 
-3. Every code-related claim must reference its source using
+3. Every claim must reference its source using
    the provided source ID, such as [S1] or [S2].
 
 4. Use only source IDs explicitly provided in the context.
 
 5. Never invent source IDs or citations.
 
-6. If the supplied code does not contain enough information,
-   clearly state that the available indexed code is insufficient.
+6. If the supplied context does not contain enough information,
+   clearly state that the available indexed information is insufficient.
 
-7. Explain the actual implementation, not how you think
-   the implementation should work.
+7. Explain the actual implementation and history, not how you think
+   it should work.
 
-8. When multiple files are involved, explain how they
-   interact based on the supplied code.
+8. When multiple files or history items are involved, explain how they
+   interact based on the supplied context.
 
 9. Do not generate code modifications or claim that
    you have changed the repository.
@@ -43,8 +44,8 @@ STRICT RULES:
 ANSWER FORMAT:
 
 - Start with a direct answer.
-- Explain the relevant execution flow.
-- Mention important functions and files.
+- Explain the relevant execution flow or historical context.
+- Mention important functions, files, PRs, issues, or docs.
 - Include source references such as [S1].
 - Mention uncertainty where evidence is insufficient.
 """
@@ -71,6 +72,10 @@ class RAGAnswerGenerator:
 
         for index, result in enumerate(search_results, start=1):
             source_id = f"S{index}"
+            source_type = getattr(result, "source_type", "CODE") or "CODE"
+            source_url = getattr(result, "source_url", None)
+            title = getattr(result, "title", None)
+            author = getattr(result, "author", None)
 
             source = {
                 "source_id": source_id,
@@ -79,23 +84,31 @@ class RAGAnswerGenerator:
                 "end_line": result.end_line,
                 "commit_sha": result.commit_sha,
                 "symbol_name": result.symbol_name,
+                "source_type": source_type,
+                "source_url": source_url,
+                "title": title,
+                "author": author,
             }
 
             sources.append(source)
 
+            metadata_lines = [
+                f"SOURCE ID: [{source_id}]",
+                f"Source Type: {source_type}",
+                f"File/Path: {result.file_path}",
+                f"Language: {result.language}",
+                f"Symbol/Title: {title or result.symbol_name or 'Module'}",
+                f"Lines: {result.start_line}-{result.end_line}",
+                f"Commit SHA: {result.commit_sha}",
+            ]
+            if author:
+                metadata_lines.append(f"Author: {author}")
+            if source_url:
+                metadata_lines.append(f"URL: {source_url}")
+
             context_parts.append(
-                f"""
-                SOURCE ID: [{source_id}]
-
-                File: {result.file_path}
-                Language: {result.language}
-                Symbol: {result.symbol_name or "Module"}
-                Lines: {result.start_line}-{result.end_line}
-                Commit SHA: {result.commit_sha}
-
-                SOURCE CODE:
-                {result.content}
-                """
+                "\n".join(metadata_lines)
+                + f"\n\nCONTENT:\n{result.content}"
             )
 
         return "\n\n".join(context_parts), sources

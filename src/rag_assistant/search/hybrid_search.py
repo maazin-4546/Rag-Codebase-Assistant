@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import numpy as np
@@ -14,6 +15,10 @@ from rag_assistant.search.embedding_provider import (generate_embeddings, genera
 
 load_dotenv()
 
+_DOC_SOURCE_TYPES = ("README", "ADR", "DOCUMENT")
+_HISTORY_NUMBER_PATTERN = re.compile(r"#(\d+)\b")
+
+
 @dataclass
 class SearchResult:
 
@@ -29,6 +34,12 @@ class SearchResult:
     content: str
     score: float
     matched_by: list[str]
+    source_type: str = "CODE"
+    source_url: str | None = None
+    title: str | None = None
+    author: str | None = None
+    external_id: str | None = None
+    metadata: dict | None = None
 
 
 class HybridSearchEngine:
@@ -260,9 +271,299 @@ class HybridSearchEngine:
             f"Repository {repository_id}: "
             f"indexed {len(chunks)} chunks and "
             f"{len(symbols)} symbols."
-            f"{repository_id}:{chunk.chunk_id}"
-            # f"{repository_id}:{symbol.symbol_id}"
         )
+
+    def index_documentation(
+        self,
+        doc_chunks: list,
+        repository_id: str,
+        repo_html_url: str | None = None,
+        replace_existing: bool = True,
+        replace_file_paths: list[str] | None = None,
+    ) -> int:
+        if not repository_id:
+            raise ValueError("Repository ID is required.")
+
+        embeddings = []
+        if doc_chunks:
+            texts = [
+                f"{chunk.title}\n{chunk.body}".strip()
+                for chunk in doc_chunks
+            ]
+            vectors = generate_embeddings(texts)
+            if len(vectors) != len(doc_chunks):
+                raise ValueError("Embedding count does not match documentation chunk count.")
+            embeddings = [
+                Vector(np.asarray(vec, dtype=np.float32))
+                for vec in vectors
+            ]
+
+        base_html_url = repo_html_url.rstrip("/") if repo_html_url else None
+
+        with get_connection(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT repository_id
+                    FROM repositories
+                    WHERE repository_id = %s
+                    """,
+                    (repository_id,),
+                )
+                if not cursor.fetchone():
+                    raise ValueError("Repository is not registered.")
+
+                if replace_existing:
+                    cursor.execute(
+                        """
+                        DELETE FROM history_items
+                        WHERE repository_id = %s
+                          AND source_type IN ('README', 'ADR', 'DOCUMENT')
+                        """,
+                        (repository_id,),
+                    )
+                elif replace_file_paths:
+                    cursor.execute(
+                        """
+                        DELETE FROM history_items
+                        WHERE repository_id = %s
+                          AND source_type IN ('README', 'ADR', 'DOCUMENT')
+                          AND file_path = ANY(%s)
+                        """,
+                        (repository_id, list(replace_file_paths)),
+                    )
+
+                if doc_chunks:
+                    rows = []
+                    for chunk, embedding in zip(doc_chunks, embeddings):
+                        source_url = (
+                            f"{base_html_url}/blob/{chunk.commit_sha}/{chunk.file_path}"
+                            f"#L{chunk.start_line}-L{chunk.end_line}"
+                            if base_html_url
+                            else chunk.file_path
+                        )
+                        metadata = {
+                            "file_path": chunk.file_path,
+                            "start_line": chunk.start_line,
+                            "end_line": chunk.end_line,
+                            "commit_sha": chunk.commit_sha,
+                        }
+                        rows.append(
+                            (
+                                repository_id,
+                                chunk.source_type,
+                                chunk.external_id,
+                                chunk.title,
+                                chunk.body,
+                                source_url,
+                                chunk.commit_sha,
+                                chunk.file_path,
+                                chunk.start_line,
+                                chunk.end_line,
+                                json.dumps(metadata),
+                                [chunk.file_path],
+                                embedding,
+                            )
+                        )
+
+                    cursor.executemany(
+                        """
+                        INSERT INTO history_items (
+                            repository_id,
+                            source_type,
+                            external_id,
+                            title,
+                            body,
+                            source_url,
+                            commit_sha,
+                            file_path,
+                            start_line,
+                            end_line,
+                            metadata,
+                            linked_file_paths,
+                            embedding,
+                            updated_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s::jsonb, %s, %s,
+                            CURRENT_TIMESTAMP
+                        )
+                        ON CONFLICT (repository_id, source_type, external_id)
+                        WHERE external_id IS NOT NULL
+                        DO UPDATE SET
+                            title = EXCLUDED.title,
+                            body = EXCLUDED.body,
+                            source_url = EXCLUDED.source_url,
+                            commit_sha = EXCLUDED.commit_sha,
+                            file_path = EXCLUDED.file_path,
+                            start_line = EXCLUDED.start_line,
+                            end_line = EXCLUDED.end_line,
+                            metadata = EXCLUDED.metadata,
+                            linked_file_paths = EXCLUDED.linked_file_paths,
+                            embedding = EXCLUDED.embedding,
+                            updated_at = CURRENT_TIMESTAMP
+                        """,
+                        rows,
+                    )
+
+            connection.commit()
+
+        return len(doc_chunks)
+
+    def index_incremental_files(
+        self,
+        chunks: list,
+        symbols: list,
+        doc_chunks: list,
+        repository_id: str,
+        affected_file_paths: list[str],
+        repo_html_url: str | None = None,
+    ) -> None:
+        """
+        Incrementally replace code chunks, symbols, and documentation items
+        only for the specified changed or removed file paths.
+        """
+        if not repository_id:
+            raise ValueError("Repository ID is required.")
+
+        normalized_paths = sorted(
+            {path.replace("\\", "/") for path in affected_file_paths if path}
+        )
+
+        chunk_records = []
+        if chunks:
+            texts = [chunk.content for chunk in chunks]
+            embeddings = generate_embeddings(texts)
+            if len(embeddings) != len(chunks) or embeddings.shape[1] != 384:
+                raise ValueError("Invalid code chunk embeddings.")
+            for chunk, embedding in zip(chunks, embeddings):
+                chunk_records.append(
+                    (
+                        f"{repository_id}:{chunk.chunk_id}",
+                        repository_id,
+                        chunk.file_path,
+                        chunk.language,
+                        chunk.chunk_type,
+                        chunk.symbol_name,
+                        chunk.start_line,
+                        chunk.end_line,
+                        chunk.commit_sha,
+                        chunk.content,
+                        Vector(np.asarray(embedding, dtype=np.float32)),
+                    )
+                )
+
+        symbol_records = [
+            (
+                f"{repository_id}:{symbol.symbol_id}",
+                repository_id,
+                symbol.name,
+                symbol.qualified_name,
+                symbol.symbol_type,
+                symbol.file_path,
+                symbol.language,
+                symbol.start_line,
+                symbol.end_line,
+                symbol.commit_sha,
+            )
+            for symbol in symbols
+        ]
+
+        with get_connection(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT repository_id FROM repositories WHERE repository_id = %s",
+                    (repository_id,),
+                )
+                if not cursor.fetchone():
+                    raise ValueError("Repository is not registered.")
+
+                if normalized_paths:
+                    for table in ("code_files", "code_chunks", "symbols"):
+                        cursor.execute(
+                            f"""
+                            DELETE FROM {table}
+                            WHERE repository_id = %s
+                              AND file_path = ANY(%s)
+                            """,
+                            (repository_id, normalized_paths),
+                        )
+
+                if chunk_records:
+                    cursor.executemany(
+                        """
+                        INSERT INTO code_chunks (
+                            chunk_id,
+                            repository_id,
+                            file_path,
+                            language,
+                            chunk_type,
+                            symbol_name,
+                            start_line,
+                            end_line,
+                            commit_sha,
+                            content,
+                            embedding
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (chunk_id)
+                        DO UPDATE SET
+                            repository_id = EXCLUDED.repository_id,
+                            file_path = EXCLUDED.file_path,
+                            language = EXCLUDED.language,
+                            chunk_type = EXCLUDED.chunk_type,
+                            symbol_name = EXCLUDED.symbol_name,
+                            start_line = EXCLUDED.start_line,
+                            end_line = EXCLUDED.end_line,
+                            commit_sha = EXCLUDED.commit_sha,
+                            content = EXCLUDED.content,
+                            embedding = EXCLUDED.embedding
+                        """,
+                        chunk_records,
+                    )
+
+                if symbol_records:
+                    cursor.executemany(
+                        """
+                        INSERT INTO symbols (
+                            symbol_id,
+                            repository_id,
+                            name,
+                            qualified_name,
+                            symbol_type,
+                            file_path,
+                            language,
+                            start_line,
+                            end_line,
+                            commit_sha
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (symbol_id)
+                        DO UPDATE SET
+                            repository_id = EXCLUDED.repository_id,
+                            name = EXCLUDED.name,
+                            qualified_name = EXCLUDED.qualified_name,
+                            symbol_type = EXCLUDED.symbol_type,
+                            file_path = EXCLUDED.file_path,
+                            language = EXCLUDED.language,
+                            start_line = EXCLUDED.start_line,
+                            end_line = EXCLUDED.end_line,
+                            commit_sha = EXCLUDED.commit_sha
+                        """,
+                        symbol_records,
+                    )
+
+            connection.commit()
+
+        if normalized_paths or doc_chunks:
+            self.index_documentation(
+                doc_chunks=doc_chunks,
+                repository_id=repository_id,
+                repo_html_url=repo_html_url,
+                replace_existing=False,
+                replace_file_paths=normalized_paths,
+            )
     
     
     @staticmethod    
@@ -440,6 +741,162 @@ class HybridSearchEngine:
 
         return cursor.fetchall()
 
+    @staticmethod
+    def _format_history_row(row: dict) -> dict:
+        source_type = row.get("source_type") or "DOCUMENT"
+        file_path = (
+            row.get("file_path")
+            or row.get("source_url")
+            or f"{source_type.lower()}:{row.get('external_id') or row['history_id']}"
+        )
+        language = "Markdown" if source_type in _DOC_SOURCE_TYPES else "GitHub"
+        title = row.get("title")
+        body = row.get("body") or ""
+        if title and title not in body:
+            content = f"{title}\n\n{body}".strip()
+        else:
+            content = body or title or ""
+
+        metadata = row.get("metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
+
+        return {
+            "chunk_id": f"history:{row['history_id']}",
+            "repository_id": row["repository_id"],
+            "file_path": file_path,
+            "language": language,
+            "chunk_type": source_type.lower(),
+            "symbol_name": title,
+            "start_line": row.get("start_line") or 1,
+            "end_line": row.get("end_line") or 1,
+            "commit_sha": row.get("commit_sha") or "github-history",
+            "content": content,
+            "source_type": source_type,
+            "source_url": row.get("source_url"),
+            "title": title,
+            "author": row.get("author"),
+            "external_id": row.get("external_id"),
+            "metadata": metadata if isinstance(metadata, dict) else None,
+        }
+
+    def _search_history_keywords(
+        self,
+        cursor,
+        query: str,
+        repository_id: str,
+        candidate_limit: int,
+        history_source_types: list[str] | None = None,
+    ):
+        numbers = [int(n) for n in _HISTORY_NUMBER_PATTERN.findall(query)]
+        type_filter_sql = "AND source_type = ANY(%s)" if history_source_types else ""
+
+        params: list = [query, repository_id]
+        if history_source_types:
+            params.append(history_source_types)
+
+        if numbers:
+            number_clause = "OR item_number = ANY(%s)"
+            params.extend([query, numbers, candidate_limit])
+        else:
+            number_clause = ""
+            params.extend([query, candidate_limit])
+
+        cursor.execute(
+            f"""
+            SELECT
+                history_id,
+                repository_id,
+                source_type,
+                external_id,
+                title,
+                body,
+                source_url,
+                commit_sha,
+                author,
+                state,
+                item_number,
+                file_path,
+                start_line,
+                end_line,
+                metadata,
+                ts_rank_cd(
+                    to_tsvector(
+                        'simple',
+                        concat_ws(' ', title, body, author, file_path)
+                    ),
+                    plainto_tsquery('simple', %s)
+                ) AS keyword_score
+            FROM history_items
+            WHERE repository_id = %s
+                {type_filter_sql}
+                AND (
+                    to_tsvector(
+                        'simple',
+                        concat_ws(' ', title, body, author, file_path)
+                    ) @@ plainto_tsquery('simple', %s)
+                    {number_clause}
+                )
+            ORDER BY keyword_score DESC, updated_at DESC
+            LIMIT %s
+            """,
+            tuple(params),
+        )
+
+        return [self._format_history_row(row) for row in cursor.fetchall()]
+
+    def _search_history_vectors(
+        self,
+        cursor,
+        query: str,
+        repository_id: str,
+        candidate_limit: int,
+        history_source_types: list[str] | None = None,
+    ):
+        query_embedding = generate_query_embedding(query)
+        query_vector = Vector(
+            np.asarray(query_embedding, dtype=np.float32).reshape(-1)
+        )
+
+        type_filter_sql = "AND source_type = ANY(%s)" if history_source_types else ""
+        params: list = [query_vector, repository_id]
+        if history_source_types:
+            params.append(history_source_types)
+        params.extend([query_vector, candidate_limit])
+
+        cursor.execute(
+            f"""
+            SELECT
+                history_id,
+                repository_id,
+                source_type,
+                external_id,
+                title,
+                body,
+                source_url,
+                commit_sha,
+                author,
+                state,
+                item_number,
+                file_path,
+                start_line,
+                end_line,
+                metadata,
+                1 - (embedding <=> %s) AS vector_score
+            FROM history_items
+            WHERE repository_id = %s
+                AND embedding IS NOT NULL
+                {type_filter_sql}
+            ORDER BY embedding <=> %s
+            LIMIT %s
+            """,
+            tuple(params),
+        )
+
+        return [self._format_history_row(row) for row in cursor.fetchall()]
 
     @staticmethod
     def _fuse_results(
@@ -463,7 +920,7 @@ class HybridSearchEngine:
                 start=1,
             ):
 
-                chunk_id = row["chunk_id"]                
+                chunk_id = row["chunk_id"]
 
                 fused[chunk_id]["row"] = row
                 fused[chunk_id]["score"] += (1.0 / (rrf_k + rank))
@@ -495,6 +952,12 @@ class HybridSearchEngine:
                     content=row["content"],
                     score=item["score"],
                     matched_by=item["matched_by"],
+                    source_type=row.get("source_type") or "CODE",
+                    source_url=row.get("source_url"),
+                    title=row.get("title"),
+                    author=row.get("author"),
+                    external_id=row.get("external_id"),
+                    metadata=row.get("metadata"),
                 )
             )
 
@@ -506,6 +969,8 @@ class HybridSearchEngine:
         repository_id: str,
         top_k: int = 5,
         candidate_limit: int = 20,
+        include_history: bool = True,
+        source_types: list[str] | None = None,
     ):
 
         if not repository_id:
@@ -522,6 +987,23 @@ class HybridSearchEngine:
             raise ValueError(
                 "Search limits must be greater than zero."
             )
+
+        normalized_types = [s.upper() for s in source_types] if source_types else None
+        search_code = normalized_types is None or "CODE" in normalized_types
+        history_types = (
+            [s for s in normalized_types if s != "CODE"]
+            if normalized_types is not None
+            else None
+        )
+        search_history = include_history and (
+            normalized_types is None or bool(history_types)
+        )
+
+        symbol_results = []
+        keyword_results = []
+        vector_results = []
+        history_keyword_results = []
+        history_vector_results = []
 
         with get_connection(self.database_url) as connection:
 
@@ -541,32 +1023,55 @@ class HybridSearchEngine:
                         "Repository is not registered."
                     )
 
-                symbol_results = self._search_exact_symbols(
-                    cursor,
-                    query,
-                    repository_id,
-                    candidate_limit,
-                )
+                if search_code:
+                    symbol_results = self._search_exact_symbols(
+                        cursor,
+                        query,
+                        repository_id,
+                        candidate_limit,
+                    )
 
-                keyword_results = self._search_keywords(
-                    cursor,
-                    query,
-                    repository_id,
-                    candidate_limit,
-                )
+                    keyword_results = self._search_keywords(
+                        cursor,
+                        query,
+                        repository_id,
+                        candidate_limit,
+                    )
 
-                vector_results = self._search_vectors(
-                    cursor,
-                    query,
-                    repository_id,
-                    candidate_limit,
-                )
+                    vector_results = self._search_vectors(
+                        cursor,
+                        query,
+                        repository_id,
+                        candidate_limit,
+                    )
+
+                if search_history:
+                    history_keyword_results = self._search_history_keywords(
+                        cursor,
+                        query,
+                        repository_id,
+                        candidate_limit,
+                        history_source_types=history_types,
+                    )
+
+                    history_vector_results = self._search_history_vectors(
+                        cursor,
+                        query,
+                        repository_id,
+                        candidate_limit,
+                        history_source_types=history_types,
+                    )
+
+        result_groups = {}
+        if search_code:
+            result_groups["symbol"] = symbol_results
+            result_groups["keyword"] = keyword_results
+            result_groups["vector"] = vector_results
+        if search_history:
+            result_groups["history_keyword"] = history_keyword_results
+            result_groups["history_vector"] = history_vector_results
 
         return self._fuse_results(
-            result_groups={
-                "symbol": symbol_results,
-                "keyword": keyword_results,
-                "vector": vector_results,
-            },
+            result_groups=result_groups,
             top_k=top_k,
         )

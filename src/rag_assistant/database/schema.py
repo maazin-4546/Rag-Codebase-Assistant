@@ -31,6 +31,30 @@ CREATE TABLE IF NOT EXISTS repositories (
 
     last_indexed_at TIMESTAMPTZ,
 
+    github_repo_id BIGINT,
+
+    installation_id BIGINT,
+
+    latest_default_branch_commit_sha TEXT,
+
+    last_history_synced_at TIMESTAMPTZ,
+
+    history_sync_cursor TIMESTAMPTZ,
+
+    sync_status TEXT NOT NULL DEFAULT 'IDLE'
+        CHECK (
+            sync_status IN (
+                'IDLE',
+                'SYNCING',
+                'SYNCED',
+                'FAILED'
+            )
+        ),
+
+    last_sync_error TEXT,
+
+    last_freshness_checked_at TIMESTAMPTZ,
+
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -207,8 +231,10 @@ CREATE TABLE IF NOT EXISTS history_items (
         CHECK (
             source_type IN (
                 'PULL_REQUEST',
-                'ISSUE',
+                'PR_REVIEW',
                 'REVIEW_COMMENT',
+                'ISSUE',
+                'ISSUE_COMMENT',
                 'README',
                 'ADR',
                 'DOCUMENT'
@@ -225,11 +251,86 @@ CREATE TABLE IF NOT EXISTS history_items (
 
     commit_sha TEXT,
 
+    author TEXT,
+
+    state TEXT,
+
+    item_number INTEGER,
+
+    parent_external_id TEXT,
+
+    file_path TEXT,
+
+    start_line INTEGER,
+
+    end_line INTEGER,
+
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+
     linked_file_paths TEXT[] DEFAULT '{}',
 
     embedding VECTOR(384),
 
-    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    source_created_at TIMESTAMPTZ,
+
+    source_updated_at TIMESTAMPTZ,
+
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+
+-- Linked issues and pull requests
+CREATE TABLE IF NOT EXISTS github_item_links (
+
+    link_id BIGSERIAL PRIMARY KEY,
+
+    repository_id TEXT NOT NULL
+        REFERENCES repositories(repository_id)
+        ON DELETE CASCADE,
+
+    source_type TEXT NOT NULL,
+
+    source_number INTEGER NOT NULL,
+
+    target_type TEXT NOT NULL,
+
+    target_number INTEGER NOT NULL,
+
+    link_type TEXT NOT NULL DEFAULT 'REFERENCES',
+
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE (
+        repository_id,
+        source_type,
+        source_number,
+        target_type,
+        target_number,
+        link_type
+    )
+);
+
+
+-- GitHub webhook delivery idempotency log
+CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
+
+    delivery_id TEXT PRIMARY KEY,
+
+    github_repo_id BIGINT,
+
+    event_type TEXT NOT NULL,
+
+    action TEXT,
+
+    payload_hash TEXT,
+
+    status TEXT NOT NULL DEFAULT 'RECEIVED',
+
+    received_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+
+    processed_at TIMESTAMPTZ
 );
 
 
@@ -306,6 +407,156 @@ ADD COLUMN IF NOT EXISTS indexed_commit_sha TEXT;
 
 ALTER TABLE repositories
 ADD COLUMN IF NOT EXISTS last_indexed_at TIMESTAMPTZ;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS github_repo_id BIGINT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS installation_id BIGINT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS latest_default_branch_commit_sha TEXT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS last_history_synced_at TIMESTAMPTZ;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS history_sync_cursor TIMESTAMPTZ;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS sync_status TEXT NOT NULL DEFAULT 'IDLE';
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
+
+ALTER TABLE repositories
+ADD COLUMN IF NOT EXISTS last_freshness_checked_at TIMESTAMPTZ;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_repositories_github_repo_id
+ON repositories(github_repo_id);
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS author TEXT;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS state TEXT;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS item_number INTEGER;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS parent_external_id TEXT;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS file_path TEXT;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS start_line INTEGER;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS end_line INTEGER;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS source_created_at TIMESTAMPTZ;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ;
+
+ALTER TABLE history_items
+ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'history_items'::regclass
+          AND conname = 'history_items_source_type_check'
+          AND pg_get_constraintdef(oid) LIKE '%PR_REVIEW%'
+    ) THEN
+        IF EXISTS (
+            SELECT 1
+            FROM pg_constraint
+            WHERE conrelid = 'history_items'::regclass
+              AND conname = 'history_items_source_type_check'
+        ) THEN
+            ALTER TABLE history_items DROP CONSTRAINT history_items_source_type_check;
+        END IF;
+
+        ALTER TABLE history_items
+        ADD CONSTRAINT history_items_source_type_check
+        CHECK (
+            source_type IN (
+                'PULL_REQUEST',
+                'PR_REVIEW',
+                'REVIEW_COMMENT',
+                'ISSUE',
+                'ISSUE_COMMENT',
+                'README',
+                'ADR',
+                'DOCUMENT'
+            )
+        );
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'repositories'::regclass
+          AND conname = 'repositories_sync_status_check'
+    ) THEN
+        ALTER TABLE repositories
+        ADD CONSTRAINT repositories_sync_status_check
+        CHECK (
+            sync_status IN (
+                'IDLE',
+                'SYNCING',
+                'SYNCED',
+                'FAILED'
+            )
+        );
+    END IF;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_history_items_repo_source_ext
+ON history_items(repository_id, source_type, external_id)
+WHERE external_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_history_repo_number
+ON history_items(repository_id, item_number);
+
+CREATE INDEX IF NOT EXISTS idx_history_repo_parent
+ON history_items(repository_id, parent_external_id);
+
+CREATE INDEX IF NOT EXISTS idx_history_repo_filepath
+ON history_items(repository_id, file_path);
+
+CREATE INDEX IF NOT EXISTS idx_history_fts
+ON history_items
+USING GIN (
+    to_tsvector(
+        'simple'::regconfig,
+        COALESCE(title, '') || ' ' ||
+        COALESCE(body, '') || ' ' ||
+        COALESCE(author, '') || ' ' ||
+        COALESCE(file_path, '')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_github_item_links_source
+ON github_item_links(repository_id, source_type, source_number);
+
+CREATE INDEX IF NOT EXISTS idx_github_item_links_target
+ON github_item_links(repository_id, target_type, target_number);
+
+CREATE INDEX IF NOT EXISTS idx_github_webhook_deliveries_repo
+ON github_webhook_deliveries(github_repo_id, received_at DESC);
 
 """
 
