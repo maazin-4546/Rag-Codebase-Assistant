@@ -11,6 +11,10 @@ __pycache__/
 .env.*
 !.env.example
 
+credentials/
+*.pem
+*.key
+
 # Jupyter temporary files
 .ipynb_checkpoints/
 
@@ -28,3 +32,6 @@ data/
 
 # Local embedding model cache
 models/
+
+# Documentation
+docs/
