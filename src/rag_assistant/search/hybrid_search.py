@@ -70,14 +70,9 @@ class HybridSearchEngine:
             chunk.end_line,
             chunk.commit_sha,
             chunk.content,
-            Vector(
-                np.asarray(
-                    embedding,
-                    dtype=np.float32,
-                )
-            ),
+            Vector(embedding),
         )
-        
+
     def index_repository(
         self,
         chunks: list,
@@ -92,46 +87,10 @@ class HybridSearchEngine:
         if not chunks:
             raise ValueError("No code chunks were provided for indexing.")
 
-        texts = [
-            chunk.content
-            for chunk in chunks
-        ]
-
-        embeddings = generate_embeddings(texts)
-
-        if len(embeddings) != len(chunks):
-            raise ValueError("Embedding count does not match code chunk count.")
-
-        if embeddings.shape[1] != 384:
-            raise ValueError("Expected 384-dimensional embeddings.")
-
-        chunk_records = []
-
-        for chunk, embedding in zip(chunks, embeddings):
-
-            database_chunk_id = (f"{repository_id}:{chunk.chunk_id}")
-
-            chunk_records.append(
-                (
-                    database_chunk_id,
-                    repository_id,
-                    chunk.file_path,
-                    chunk.language,
-                    chunk.chunk_type,
-                    chunk.symbol_name,
-                    chunk.start_line,
-                    chunk.end_line,
-                    chunk.commit_sha,
-                    chunk.content,
-                    Vector(
-                        np.asarray(
-                            embedding,
-                            dtype=np.float32,
-                        )
-                    ),
-                )
-            )
-            
+        batch_size = max(
+            1,
+            int(os.getenv("EMBEDDING_BATCH_SIZE", "16")),
+        )
 
         symbol_records = [
             (
@@ -148,7 +107,6 @@ class HybridSearchEngine:
             )
             for symbol in symbols
         ]
-        
 
         with get_connection(self.database_url) as connection:
 
@@ -184,8 +142,7 @@ class HybridSearchEngine:
                             (repository_id,),
                         )
 
-                cursor.executemany(
-                    """
+                insert_sql = """
                     INSERT INTO code_chunks (
                         chunk_id,
                         repository_id,
@@ -215,9 +172,49 @@ class HybridSearchEngine:
                         commit_sha = EXCLUDED.commit_sha,
                         content = EXCLUDED.content,
                         embedding = EXCLUDED.embedding
-                    """,
-                    chunk_records,
-                )
+                """
+
+                for start in range(0, len(chunks), batch_size):
+                    batch_chunks = chunks[start:start + batch_size]
+                    texts = [chunk.content for chunk in batch_chunks]
+
+                    embeddings = generate_embeddings(
+                        texts,
+                        model_name=self.model_name,
+                        batch_size=batch_size,
+                    )
+
+                    if len(embeddings) != len(batch_chunks):
+                        raise ValueError(
+                            "Embedding count does not match code chunk count."
+                        )
+
+                    if embeddings.shape[1] != 384:
+                        raise ValueError(
+                            "Expected 384-dimensional embeddings."
+                        )
+
+                    chunk_records = [
+                        (
+                            f"{repository_id}:{chunk.chunk_id}",
+                            repository_id,
+                            chunk.file_path,
+                            chunk.language,
+                            chunk.chunk_type,
+                            chunk.symbol_name,
+                            chunk.start_line,
+                            chunk.end_line,
+                            chunk.commit_sha,
+                            chunk.content,
+                            Vector(embedding),
+                        )
+                        for chunk, embedding in zip(
+                            batch_chunks,
+                            embeddings,
+                        )
+                    ]
+
+                    cursor.executemany(insert_sql, chunk_records)
 
                 if symbol_records:
 
@@ -260,8 +257,6 @@ class HybridSearchEngine:
             f"Repository {repository_id}: "
             f"indexed {len(chunks)} chunks and "
             f"{len(symbols)} symbols."
-            f"{repository_id}:{chunk.chunk_id}"
-            # f"{repository_id}:{symbol.symbol_id}"
         )
     
     
@@ -404,12 +399,16 @@ class HybridSearchEngine:
         candidate_limit: int,
     ):
 
-        query_embedding = generate_query_embedding(query)
+        query_embedding = generate_query_embedding(
+            query,
+            model_name=self.model_name,
+        )
 
         query_vector = Vector(
             np.asarray(
                 query_embedding,
                 dtype=np.float32,
+                copy=False,
             ).reshape(-1)
         )
 

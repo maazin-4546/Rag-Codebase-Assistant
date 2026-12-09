@@ -1,6 +1,5 @@
 # Python virtual environment
 .venv/
-venv/
 
 # Python cache
 __pycache__/
@@ -35,3 +34,4 @@ models/
 
 # Documentation
 docs/
+.venv-fastembed/
